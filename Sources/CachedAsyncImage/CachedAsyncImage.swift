@@ -3,6 +3,7 @@
 //
 
 import SwiftUI
+import ImageIO
 
 /// A view that asynchronously loads, cache and displays an image.
 ///
@@ -294,10 +295,9 @@ public struct CachedAsyncImage<Content>: View where Content: View {
     ///   - content: A closure that takes the load phase as an input, and
     ///     returns the view to display for the specified phase.
     public init(urlRequest: URLRequest?, urlCache: URLCache = .shared, scale: CGFloat = 1, transaction: Transaction = Transaction(), @ViewBuilder content: @escaping (AsyncImagePhase) -> Content) {
-        let configuration = URLSessionConfiguration.default
-        configuration.urlCache = urlCache
         self.urlRequest = urlRequest
-        self.urlSession =  URLSession(configuration: configuration)
+        // init runs on every parent re-render, so sessions are shared rather than made here
+        self.urlSession = SessionStore.shared.session(for: urlCache)
         self.scale = scale
         self.transaction = transaction
         self.content = content
@@ -310,6 +310,10 @@ public struct CachedAsyncImage<Content>: View where Content: View {
     }
     
     private func load() async {
+        if let key = urlRequest?.url?.absoluteString, let cached = decodedImageCache.object(forKey: key as NSString) {
+            phase = .success(Self.image(from: cached))
+            return
+        }
         do {
             if let urlRequest = urlRequest {
                 let (image, metrics) = try await remoteImage(from: urlRequest, session: urlSession)
@@ -346,10 +350,45 @@ private extension AsyncImage {
 // MARK: - Helpers
 
 #if os(macOS)
-private typealias PlatformImage = NSImage
+typealias PlatformImage = NSImage
 #else
-private typealias PlatformImage = UIImage
+typealias PlatformImage = UIImage
 #endif
+
+/// decodes off the main thread up front, so the first frame that shows the image doesn't wait on the decode
+func decodeForDisplay(_ data: Data, scale: CGFloat) async -> PlatformImage? {
+#if os(macOS)
+    guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+          let cgImage = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+    else { return nil }
+    return NSImage(cgImage: cgImage, size: .zero)
+#else
+    guard let image = UIImage(data: data, scale: scale) else { return nil }
+    #if os(watchOS)
+    return image
+    #else
+    return await image.byPreparingForDisplay() ?? image
+    #endif
+#endif
+}
+
+final class SessionStore: @unchecked Sendable {
+    static let shared = SessionStore()
+    private let lock = NSLock()
+    // keyed by identity; each session's configuration holds its cache, so an identifier is never reused
+    private var sessions: [ObjectIdentifier: URLSession] = [:]
+
+    func session(for cache: URLCache) -> URLSession {
+        lock.lock()
+        defer { lock.unlock() }
+        if let session = sessions[ObjectIdentifier(cache)] { return session }
+        let configuration = URLSessionConfiguration.default
+        configuration.urlCache = cache
+        let session = URLSession(configuration: configuration)
+        sessions[ObjectIdentifier(cache)] = session
+        return session
+    }
+}
 
 private let decodedImageCache: NSCache<NSString, PlatformImage> = {
     let cache = NSCache<NSString, PlatformImage>()
@@ -367,27 +406,11 @@ private extension CachedAsyncImage {
             let lastCachedResponse = CachedURLResponse(response: lastResponse, data: data)
             session.configuration.urlCache!.storeCachedResponse(lastCachedResponse, for: request)
         }
-        let platformImage = try decodedImage(from: data)
+        guard let platformImage = await decodeForDisplay(data, scale: scale) else { throw AsyncImage<Content>.LoadingError() }
         if let key = request.url?.absoluteString {
             decodedImageCache.setObject(platformImage, forKey: key as NSString)
         }
         return (Self.image(from: platformImage), metrics)
-    }
-
-    private func decodedImage(from data: Data) throws -> PlatformImage {
-#if os(macOS)
-        if let nsImage = NSImage(data: data) {
-            return nsImage
-        } else {
-            throw AsyncImage<Content>.LoadingError()
-        }
-#else
-        if let uiImage = UIImage(data: data, scale: scale) {
-            return uiImage
-        } else {
-            throw AsyncImage<Content>.LoadingError()
-        }
-#endif
     }
 
     static func image(from platformImage: PlatformImage) -> Image {

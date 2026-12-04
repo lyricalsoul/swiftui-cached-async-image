@@ -17,7 +17,8 @@ let package = Package(
             targets: ["CachedAsyncImage"])
     ],
     targets: [
-        .target(name: "CachedAsyncImage")
+        .target(name: "CachedAsyncImage"),
+        .testTarget(name: "CachedAsyncImageTests", dependencies: ["CachedAsyncImage"])
     ]
 )
 
